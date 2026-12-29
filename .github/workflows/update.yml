@@ -1,9 +1,24 @@
 name: Update Face-off data
 
+# MightPulse captures its numbers once a day, a few minutes after the daily reset (00:00 UTC).
+# The robot is started several times a day. Each start first checks whether MightPulse has newer
+# numbers than the site (a few seconds). Only then does the full run follow (about one hour).
+# A late or dropped start is caught by the next one.
 on:
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '27 0 * * *'
+    - cron: '57 0 * * *'
+    - cron: '47 1 * * *'
+    - cron: '47 3 * * *'
+    - cron: '47 7 * * *'
+    - cron: '47 13 * * *'
+    - cron: '47 19 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Run even if the site already has the newest numbers'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -18,16 +33,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    outputs:
+      published: ${{ steps.fetch.outputs.published }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Fetch kingdom data
+      - name: Fetch kingdom data (only if MightPulse has new numbers)
+        id: fetch
         env:
           MIGHTPULSE_KEY: ${{ secrets.MIGHTPULSE_KEY }}
-        run: python faceoff_fetch.py site
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python faceoff_fetch.py site $FORCE
       - name: Keep the daily schedule alive (GitHub pauses schedules after 60 days without a commit)
+        if: steps.fetch.outputs.published == 'yes'
         run: |
           mkdir -p log && cp site/status.json log/last-run.json
           git config user.name "faceoff-bot"
@@ -36,12 +56,15 @@ jobs:
           git commit -m "Daily data run" || echo "nothing new"
           git push
       - uses: actions/configure-pages@v5
+        if: steps.fetch.outputs.published == 'yes'
       - uses: actions/upload-pages-artifact@v4
+        if: steps.fetch.outputs.published == 'yes'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.published == 'yes'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

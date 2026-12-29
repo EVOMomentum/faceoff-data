@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Face-off data builder. Runs on GitHub Actions (once a day) and writes a small static site:
+"""Face-off data builder. Runs on GitHub Actions and writes a small static site:
 
   site/kingdoms.json     basic numbers + KvK record for every kingdom (the picker list)
   site/k/<number>.json   boards and top players of one kingdom (loaded when a kingdom is chosen)
   site/status.json       what the last run did
 
+MightPulse captures its boards once a day, a few minutes after the daily reset (00:00 UTC).
+The robot is started several times a day. Each start first asks MightPulse when it last captured
+(3 requests). Only if that is newer than what the site already shows does the full run follow
+(one request per kingdom). So the site gets the new numbers soon after the reset, a late or
+dropped start is caught by the next one, and the daily request limit is never used twice.
+
 The MightPulse key comes from the environment variable MIGHTPULSE_KEY (a GitHub secret).
 It is never written to any file and never printed.
 Only kingdom numbers are sent to MightPulse. Player IDs are read but never stored.
 
-Usage:  python faceoff_fetch.py <output folder> [--only 447,496] [--pause 1.15]
+Usage:  python faceoff_fetch.py <output folder> [--only 447,496] [--pause 1.05] [--force]
+        --force  do the full run even if the site already has the newest data
 """
 import base64, datetime, json, os, sys, time, urllib.error, urllib.request
 from collections import defaultdict
@@ -18,6 +25,82 @@ API = 'https://api.mightpulse.com/v1'
 KVK = 'https://kingshot.net/api/kvk/matches?season=all&limit=100&page=%d'
 AV_PREFIX = 'https://got-global-avatar.akamaized.net/avatar/'
 KEY = os.environ.get('MIGHTPULSE_KEY', '').strip()
+PAUSE = 1.05          # seconds between the starts of two MightPulse requests (the limit is 60 a minute)
+_last_call = [0.0]
+
+
+def pace(seconds):
+    """Waits until `seconds` have passed since the previous MightPulse request started."""
+    wait = _last_call[0] + seconds - time.time()
+    if wait > 0:
+        time.sleep(wait)
+    _last_call[0] = time.time()
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%MZ')
+
+
+def ts_of(text):
+    """Seconds for a time like 2026-12-29T00:14Z, or None."""
+    try:
+        return datetime.datetime.strptime(text, '%Y-%m-%dT%H:%MZ').replace(tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def captured(resp):
+    """When MightPulse captured the boards of this kingdom (seconds), or None."""
+    caps = [b.get('captured_at') for b in (resp or {}).get('boards') or []
+            if isinstance(b, dict) and isinstance(b.get('captured_at'), (int, float))]
+    return max(caps) if caps else None
+
+
+def source_capture(count, pause):
+    """The time of MightPulse's last capture run: the oldest capture among the first, a middle and the last kingdom.
+    None if it cannot be told, or if MightPulse is still working on the numbers."""
+    caps = []
+    for kid in (1, max(1, count // 2)):
+        pace(pause)
+        r = get_json('%s/kingdoms/%d?include=boards&limit=1' % (API, kid), auth=True)
+        c = captured(r)
+        if not c or (r.get('kingdom') or {}).get('stats_pending'):
+            return None
+        caps.append(c)
+    for kid in range(count, max(count - 6, 1), -1):     # the newest kingdoms may have no boards yet
+        pace(pause)
+        r = get_json('%s/kingdoms/%d?include=boards&limit=1' % (API, kid), auth=True)
+        c = captured(r)
+        if c:
+            caps.append(c)
+            break
+    else:
+        return None
+    return min(caps)
+
+
+def published_status(here):
+    """What the site shows right now: its status.json (asked without cache), else the copy in the repository."""
+    repo = os.environ.get('GITHUB_REPOSITORY', '')
+    if '/' in repo:
+        owner, name = repo.split('/', 1)
+        j = get_json('https://%s.github.io/%s/status.json?t=%d' % (owner.lower(), name, time.time()), tries=2)
+        if isinstance(j, dict) and j.get('updated'):
+            return j
+    try:
+        with open(os.path.join(here, 'log', 'last-run.json')) as f:
+            j = json.load(f)
+        return j if isinstance(j, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def tell_workflow(published):
+    """Tells the GitHub workflow whether there is a new site to deploy."""
+    path = os.environ.get('GITHUB_OUTPUT')
+    if path:
+        with open(path, 'a') as f:
+            f.write('published=%s\n' % ('yes' if published else 'no'))
 
 # order of the board totals inside kingdoms.json (the page reads the same order from "tt")
 TT = ['alliance_power', 'alliance_kills', 'personal_power', 'kills', 'single_hero', 'hero_total', 'troop_power',
@@ -142,7 +225,8 @@ def main():
         raise SystemExit(__doc__)
     out = args[0]
     only = None
-    pause = 1.15
+    pause = PAUSE
+    force = '--force' in args
     if '--only' in args:
         only = [int(x) for x in args[args.index('--only') + 1].split(',')]
     if '--pause' in args:
@@ -152,21 +236,40 @@ def main():
     os.makedirs(os.path.join(out, 'k'), exist_ok=True)
     now = datetime.datetime.now(datetime.timezone.utc)
 
-    if only:
-        kids = only
-    else:
-        first = get_json(API + '/kingdoms?page=1', auth=True)
-        if not first:
-            raise SystemExit('Could not read the kingdom list.')
-        kids = list(range(1, int(first['count']) + 21))   # a few extra numbers in case new kingdoms appeared
-        time.sleep(pause)
+    pace(pause)
+    first = get_json(API + '/kingdoms?page=1', auth=True)
+    if not first:
+        raise SystemExit('Could not read the kingdom list.')
+    count = int(first['count'])
+    kids = only or list(range(1, count + 21))   # a few extra numbers in case new kingdoms appeared
 
-    rows, failed, got = [], [], 0
+    # Is there anything new? MightPulse captures once a day; the site may already have that capture.
+    src = source_capture(count, pause)
+    pub = published_status(here)
+    pub_cap, pub_run = ts_of(pub.get('captured')), ts_of(pub.get('updated'))
+    if src:
+        have = (pub_cap is not None and pub_cap >= src - 60) or (pub_cap is None and pub_run is not None and pub_run > src)
+        print('MightPulse captured %s; the site has %s' % (iso(src), pub.get('captured') or pub.get('updated') or 'nothing'), flush=True)
+    else:   # capture time unknown: at most one run per day
+        have = pub_run is not None and iso(pub_run)[:10] == now.strftime('%Y-%m-%d')
+        print('MightPulse capture time unknown (or still in progress); the site was built %s' % (pub.get('updated') or 'never'), flush=True)
+    if have and not force and not only:
+        print('Nothing new: the site already has the newest numbers. No run needed.', flush=True)
+        tell_workflow(False)
+        return
+    usage = get_json(API + '/usage', auth=True, tries=2) or {}
+    left = (usage.get('daily') or {}).get('remaining')
+    if isinstance(left, int) and left < len(kids) + 30:
+        print('Not enough MightPulse requests left today (%d left, %d needed). The next start tries again.' % (left, len(kids) + 30), flush=True)
+        tell_workflow(False)
+        return
+
+    rows, failed, got, caps = [], [], 0, []
     t0 = time.time()
     try:
         for i, kid in enumerate(kids):
+            pace(pause)
             resp = get_json('%s/kingdoms/%d?include=boards&limit=100' % (API, kid), auth=True)
-            time.sleep(pause)
             if not resp or not resp.get('kingdom'):
                 if kid <= (len(kids) - 20 if not only else 10 ** 9):
                     failed.append(kid)
@@ -175,6 +278,10 @@ def main():
             got += 1
             deep = shape(resp)
             deep.update({'kid': kid, 'updated': now.strftime('%Y-%m-%dT%H:%MZ')})
+            cap = captured(resp)
+            if cap:
+                deep['cap'] = iso(cap)      # when MightPulse captured these numbers
+                caps.append(cap)
             with open(os.path.join(out, 'k', '%d.json' % kid), 'w', encoding='utf-8') as f:
                 json.dump(deep, f, ensure_ascii=False, separators=(',', ':'))
             bt = {x['key']: x['total'] for x in (K.get('board_totals') or [])}
@@ -184,6 +291,7 @@ def main():
                 print('%d kingdoms done, %.0f min' % (got, (time.time() - t0) / 60), flush=True)
     except DailyLimit:
         print('Stopped: the daily MightPulse limit is used up. Nothing was published.', flush=True)
+        tell_workflow(False)
         raise SystemExit(2)
 
     if not only and got < 0.9 * (len(kids) - 20):
@@ -199,14 +307,18 @@ def main():
         row.append(kv(r[0]))
         final.append(row)
     day = now.strftime('%Y-%m-%d')
-    idx = {'asOf': day, 'kvAsOf': day, 'kvLast': kv.last, 'icons': [icons_all[n] for n in used], 'cols': COLS, 'tt': TT, 'rows': final}
+    # capAt: when MightPulse captured the numbers (the oldest capture seen in this run, normally a few minutes after the reset)
+    cap_at = iso(src) if src else (iso(min(caps)) if caps else None)
+    idx = {'asOf': day, 'capAt': cap_at, 'kvAsOf': day, 'kvLast': kv.last, 'icons': [icons_all[n] for n in used], 'cols': COLS, 'tt': TT, 'rows': final}
     with open(os.path.join(out, 'kingdoms.json'), 'w', encoding='utf-8') as f:
         json.dump(idx, f, ensure_ascii=False, separators=(',', ':'))
     with open(os.path.join(out, 'status.json'), 'w') as f:
-        json.dump({'updated': now.strftime('%Y-%m-%dT%H:%MZ'), 'kingdoms': got, 'failed': failed[:200]}, f)
+        json.dump({'updated': now.strftime('%Y-%m-%dT%H:%MZ'), 'captured': cap_at, 'kingdoms': got, 'failed': failed[:200],
+                   'minutes': round((time.time() - t0) / 60)}, f)
     with open(os.path.join(out, 'index.html'), 'w') as f:
         f.write('<!doctype html><meta charset="utf-8"><title>Face-off data</title><p>Data for the Face-off page. Updated %s, %d kingdoms.</p>' % (now.strftime('%Y-%m-%d %H:%M UTC'), got))
     open(os.path.join(out, '.nojekyll'), 'w').close()
+    tell_workflow(True)
     print('done: %d kingdoms, %d failed, %.0f min' % (got, len(failed), (time.time() - t0) / 60), flush=True)
 
 
