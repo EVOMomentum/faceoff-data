@@ -40,6 +40,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Save the visit counts of the page (may fail; the data run does not depend on it)
+        continue-on-error: true
+        run: |
+          python visits.py
+          [ -f log/visits.json ] || exit 0
+          git config user.name "faceoff-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add log/visits.json
+          git commit -m "Visit counts" || exit 0
+          git pull --rebase -q origin main || true
+          git push
       - name: Fetch kingdom data (only if MightPulse has new numbers)
         id: fetch
         env:
@@ -48,12 +59,14 @@ jobs:
         run: python faceoff_fetch.py site $FORCE
       - name: Keep the daily schedule alive (GitHub pauses schedules after 60 days without a commit)
         if: steps.fetch.outputs.published == 'yes'
+        continue-on-error: true
         run: |
           mkdir -p log && cp site/status.json log/last-run.json
           git config user.name "faceoff-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add log/last-run.json
           git commit -m "Daily data run" || echo "nothing new"
+          git pull --rebase -q origin main || true
           git push
       - uses: actions/configure-pages@v5
         if: steps.fetch.outputs.published == 'yes'
