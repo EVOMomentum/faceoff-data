@@ -17,21 +17,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KINDS = ['v', 'u', 'ov', 'kvk', 'hu', 'det', 'img', 'lnk']
 API = 'https://abacus.jasoncameron.dev/get/%s/%s.%s'
 PAUSE = 0.5      # the service allows 30 requests in 10 seconds
+BUDGET = 90      # seconds this script may take in all; the data run must not wait for the counting service
 
 
-def read(url):
+def read(url, deadline):
     """Counter value, 0 if the counter does not exist yet, None if it could not be read."""
-    for attempt in range(3):
+    for attempt in range(2):
+        if time.time() > deadline:
+            return None
         req = urllib.request.Request(url, headers={'User-Agent': 'faceoff-visits', 'Accept': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=8) as r:
                 v = json.load(r).get('value')
                 return v if isinstance(v, int) and v >= 0 else None
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return 0
             if e.code == 429:
-                time.sleep(11)
+                time.sleep(6)
                 continue
             time.sleep(2 * (attempt + 1))
         except Exception:
@@ -53,16 +56,21 @@ def main():
     before = json.dumps(days, sort_keys=True)
     now = datetime.datetime.now(datetime.timezone.utc)
     got = failed = 0
+    deadline = time.time() + BUDGET
+    in_a_row = 0
     for n in range(back):
         day = now - datetime.timedelta(days=n)
         key = day.strftime('%Y-%m-%d')
         row = dict(days.get(key) or {})
         for kind in KINDS:
-            v = read(API % (ns, kind, day.strftime('%Y%m%d')))
-            time.sleep(PAUSE)
+            v = None if in_a_row >= 4 else read(API % (ns, kind, day.strftime('%Y%m%d')), deadline)
+            if in_a_row < 4:
+                time.sleep(PAUSE)
             if v is None:
                 failed += 1
+                in_a_row += 1       # after four failures in a row the service is taken as down: no more requests
                 continue
+            in_a_row = 0
             got += 1
             if v > row.get(kind, 0):        # a count never goes down
                 row[kind] = v

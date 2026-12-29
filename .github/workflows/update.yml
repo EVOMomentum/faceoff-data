@@ -42,6 +42,7 @@ jobs:
           python-version: '3.12'
       - name: Save the visit counts of the page (may fail; the data run does not depend on it)
         continue-on-error: true
+        timeout-minutes: 3
         run: |
           python visits.py
           [ -f log/visits.json ] || exit 0
