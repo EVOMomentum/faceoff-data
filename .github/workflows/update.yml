@@ -1,8 +1,9 @@
 name: Update Face-off data
 
-# MightPulse captures its numbers once a day, a few minutes after the daily reset (00:00 UTC).
-# The robot is started several times a day. Each start first checks whether MightPulse has newer
-# numbers than the site (a few seconds). Only then does the full run follow (about one hour).
+# MightPulse captures its numbers once a day, a few minutes after the daily reset (00:00 UTC), and
+# releases them kingdom by kingdom over about an hour. The robot follows right behind.
+# It is started several times a day. Each start first checks whether MightPulse has newer numbers
+# than the site (a few seconds). Only then does the full run follow (about one hour).
 # A late or dropped start is caught by the next one.
 on:
   schedule:
@@ -32,7 +33,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
     outputs:
       published: ${{ steps.fetch.outputs.published }}
     steps:

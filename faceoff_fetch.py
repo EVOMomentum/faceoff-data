@@ -5,11 +5,13 @@
   site/k/<number>.json   boards and top players of one kingdom (loaded when a kingdom is chosen)
   site/status.json       what the last run did
 
-MightPulse captures its boards once a day, a few minutes after the daily reset (00:00 UTC).
-The robot is started several times a day. Each start first asks MightPulse when it last captured
-(3 requests). Only if that is newer than what the site already shows does the full run follow
-(one request per kingdom). So the site gets the new numbers soon after the reset, a late or
-dropped start is caught by the next one, and the daily request limit is never used twice.
+MightPulse captures its boards once a day, a few minutes after the daily reset (00:00 UTC), and then
+releases them kingdom by kingdom, from number 1 upwards, over about an hour. The robot follows right
+behind in the same order: when it meets a kingdom that still has yesterday's lists, it waits a little
+and asks again. The robot is started several times a day. Each start first asks MightPulse how far it
+is (a few requests). Only if there is something newer than the site has does the run follow (one
+request per kingdom). A late or dropped start is caught by the next one, and the daily request limit
+is never used twice.
 
 The MightPulse key comes from the environment variable MIGHTPULSE_KEY (a GitHub secret).
 It is never written to any file and never printed.
@@ -59,34 +61,83 @@ def captured(resp):
 RUN_WINDOW = 3 * 3600     # captures less than this apart belong to the same capture run of the source
 
 
+PATIENCE = 60 * 60        # seconds a run may wait in all for kingdoms that are not released yet
+POLL = 120                # seconds between two looks at such a kingdom
+START_WAIT = 45 * 60      # seconds a night start may wait for the source to begin
+AHEAD = 40                # how far ahead to look to tell "not released yet" from "no longer captured"
+
+
+def look(kid, pause):
+    """When the lists of one kingdom were captured (one small request), or None."""
+    pace(pause)
+    return captured(get_json('%s/kingdoms/%d?include=boards&limit=1' % (API, kid), auth=True))
+
+
 def source_capture(count, pause):
-    """Looks at a few kingdoms to see how far the source's daily capture run is. Returns (time, state):
-      'ok'       the run is complete; time = when it began (the oldest capture of this run among the samples)
-      'pending'  the run has not reached the last kingdoms yet, or the source is still working on its numbers
+    """Looks at a few kingdoms to see how far the source's daily release is. Returns (time, state):
+      'ok'       all samples are from the same capture run; time = when that run began
+      'running'  the first kingdoms are new, the last ones are not released yet; time = when the new run began
       'unknown'  the source names no capture time
     A kingdom that the source no longer captures keeps an old time; such samples are left out."""
-    body, tail = [], None
-    for kid in sorted({1, max(1, count // 4), max(1, count // 2), max(1, 3 * count // 4)}):
-        pace(pause)
-        r = get_json('%s/kingdoms/%d?include=boards&limit=1' % (API, kid), auth=True)
-        c = captured(r)
-        if c:
-            body.append((c, bool(((r or {}).get('kingdom') or {}).get('stats_pending'))))
-    for kid in range(count, max(count - 6, 1), -1):     # the newest kingdoms are captured last; some have no boards yet
-        pace(pause)
-        r = get_json('%s/kingdoms/%d?include=boards&limit=1' % (API, kid), auth=True)
-        c = captured(r)
-        if c and (tail is None or c > tail[0]):
-            tail = (c, bool(((r or {}).get('kingdom') or {}).get('stats_pending')))
-        if tail and body and tail[0] >= max(x[0] for x in body) - RUN_WINDOW:
+    body = [c for c in (look(k, pause) for k in sorted({1, max(1, count // 4), max(1, count // 2), max(1, 3 * count // 4)})) if c]
+    tail = None
+    for kid in range(count, max(count - 6, 1), -1):     # the newest kingdoms are released last; some have no boards yet
+        c = look(kid, pause)
+        if c and (tail is None or c > tail):
+            tail = c
+        if tail and body and tail >= max(body) - RUN_WINDOW:
             break
     if not body or tail is None:
         return None, 'unknown'
-    newest = max([x[0] for x in body] + [tail[0]])
-    run = [x for x in body if x[0] >= newest - RUN_WINDOW]
-    if tail[0] < newest - RUN_WINDOW or tail[1] or any(x[1] for x in run):
-        return newest, 'pending'
-    return min([x[0] for x in run] + [tail[0]]), 'ok'
+    newest = max(body + [tail])
+    began = min(c for c in body + [tail] if c >= newest - RUN_WINDOW)
+    return began, 'ok' if tail >= newest - RUN_WINDOW else 'running'
+
+
+class Follower:
+    """Keeps the run right behind the source's release (see the text at the top)."""
+
+    def __init__(self, src, count, pause, fetch):
+        self.src, self.count, self.pause, self.fetch = src, count, pause, fetch
+        self.waited = self.tail_waited = 0.0
+        self.odd = 0            # kingdoms passed by although their lists are old
+        self.on = src is not None
+
+    def is_old(self, resp):
+        c = captured(resp)
+        return self.src is not None and c is not None and c < self.src - 600
+
+    def ahead_is_new(self, kid):
+        """Is a kingdom further on already released? Looks at three, as one of them may itself be no longer captured."""
+        far = [k for k in (kid + AHEAD, kid + AHEAD + 13, kid + AHEAD + 27) if k <= self.count]
+        near = [k for k in range(self.count, kid, -1) if k not in far][:3 - len(far)]
+        return any((look(k, self.pause) or 0) >= self.src - 600 for k in far + near)
+
+    def ready(self, kid, resp):
+        """Returns the answer to use for this kingdom, after waiting for its new lists if they are still to come."""
+        while self.on and self.is_old(resp):
+            ahead = self.ahead_is_new(kid)
+            if not ahead:           # right at the edge of the release: give the source a head start
+                last = kid + AHEAD > self.count
+                if last and self.tail_waited >= 600:            # the last kingdoms of all: ten minutes are enough
+                    break
+                if self.waited >= PATIENCE:
+                    self.on = False
+                    print('Waited %.0f min in all; the remaining kingdoms are taken as they are (from %d on).' % (self.waited / 60, kid), flush=True)
+                    break
+                print('Kingdom %d is not released yet, waiting' % kid, flush=True)
+                time.sleep(POLL)
+                self.waited += POLL
+                if last:
+                    self.tail_waited += POLL
+            again = self.fetch(kid)
+            if again and again.get('kingdom'):
+                resp = again
+            if ahead and self.is_old(resp):     # only this kingdom is old: go on, it is asked again at the end
+                self.odd += 1
+                self.on = self.odd < 100        # so many exceptions: stop looking, take what there is
+                break
+        return resp
 
 
 def published_status(here):
@@ -248,7 +299,7 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     icons_all = json.load(open(os.path.join(here, 'icons.json')))
     os.makedirs(os.path.join(out, 'k'), exist_ok=True)
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc)
 
     try:
         pace(pause)
@@ -263,12 +314,22 @@ def main():
         pub = published_status(here)
         pub_cap, pub_run = ts_of(pub.get('captured')), ts_of(pub.get('updated'))
         old = pub_run is None or now.timestamp() - pub_run > 26 * 3600      # safety net: never more than about a day without a run
-        if state == 'pending':
-            print('MightPulse is still working on its numbers (newest capture %s).' % iso(src), flush=True)
-            have = True
-        elif state == 'ok':
+        if src and not force and not only and now.hour < 3 and iso(src)[:10] < now.strftime('%Y-%m-%d'):
+            print('MightPulse has not begun with today yet (last capture %s), waiting' % iso(src), flush=True)
+            until = time.time() + START_WAIT
+            while time.time() < until:
+                time.sleep(POLL)
+                c = look(1, pause) or 0
+                if c < src + RUN_WINDOW:
+                    c = look(2, pause) or 0         # in case kingdom 1 is the one that is no longer captured
+                if c >= src + RUN_WINDOW:
+                    src, state = c, 'running'
+                    now = datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc)
+                    break
+        if src:
             have = (pub_cap is not None and pub_cap >= src - 60) or (pub_cap is None and pub_run is not None and pub_run > src)
-            print('MightPulse captured %s; the site has %s' % (iso(src), pub.get('captured') or pub.get('updated') or 'nothing'), flush=True)
+            print('MightPulse captured %s%s; the site has %s' % (iso(src), ' (release still running)' if state == 'running' else '',
+                                                                 pub.get('captured') or pub.get('updated') or 'nothing'), flush=True)
         else:   # capture time unknown: at most one run per day
             have = pub_run is not None and iso(pub_run)[:10] == now.strftime('%Y-%m-%d')
             print('MightPulse names no capture time; the site was built %s' % (pub.get('updated') or 'never'), flush=True)
@@ -276,15 +337,13 @@ def main():
             have = False
             print('Safety net: the last run is more than 26 hours old, so a run is done anyway.', flush=True)
         if have and not force and not only:
-            print('The next start tries again.' if state == 'pending' else 'Nothing new: the site already has the newest numbers. No run needed.', flush=True)
+            print('Nothing new: the site already has the newest numbers. No run needed.', flush=True)
             tell_workflow(False)
             return
-        if state != 'ok':
-            src = None              # no single capture time to stamp the run with: the oldest capture seen in the run is used
         usage = get_json(API + '/usage', auth=True, tries=2) or {}
         left = (usage.get('daily') or {}).get('remaining')
-        if isinstance(left, int) and left < len(kids) + 30:
-            print('Not enough MightPulse requests left today (%d left, %d needed). The next start tries again.' % (left, len(kids) + 30), flush=True)
+        if isinstance(left, int) and left < len(kids) + 150:
+            print('Not enough MightPulse requests left today (%d left, %d needed). The next start tries again.' % (left, len(kids) + 150), flush=True)
             tell_workflow(False)
             return
     except DailyLimit:
@@ -292,35 +351,61 @@ def main():
         tell_workflow(False)
         return
 
-    rows, failed, got, caps = [], [], 0, []
+    rowmap, capmap, failed = {}, {}, []
     t0 = time.time()
+
+    def fetch(kid):
+        pace(pause)
+        return get_json('%s/kingdoms/%d?include=boards&limit=100' % (API, kid), auth=True)
+
+    def take(kid, resp):
+        """Writes the file of one kingdom and keeps its row for the list."""
+        K = resp['kingdom']
+        deep = shape(resp)
+        deep.update({'kid': kid, 'updated': now.strftime('%Y-%m-%dT%H:%MZ')})
+        cap = captured(resp)
+        if cap:
+            deep['cap'] = iso(cap)      # when MightPulse captured these numbers
+            capmap[kid] = cap
+        with open(os.path.join(out, 'k', '%d.json' % kid), 'w', encoding='utf-8') as f:
+            json.dump(deep, f, ensure_ascii=False, separators=(',', ':'))
+        bt = {x['key']: x['total'] for x in (K.get('board_totals') or [])}
+        icon = (K.get('banner_url') or '').rsplit('/', 1)[-1]
+        rowmap[kid] = [kid, K.get('name') or None, icon] + [K.get(c) for c in COLS[3:]] + [bt.get(k) for k in TT]
+
+    fol = Follower(src, count, pause, fetch)
     try:
-        for i, kid in enumerate(kids):
-            pace(pause)
-            resp = get_json('%s/kingdoms/%d?include=boards&limit=100' % (API, kid), auth=True)
+        for kid in kids:
+            resp = fetch(kid)
             if not resp or not resp.get('kingdom'):
                 if kid <= (len(kids) - 20 if not only else 10 ** 9):
                     failed.append(kid)
                 continue
-            K = resp['kingdom']
-            got += 1
-            deep = shape(resp)
-            deep.update({'kid': kid, 'updated': now.strftime('%Y-%m-%dT%H:%MZ')})
-            cap = captured(resp)
-            if cap:
-                deep['cap'] = iso(cap)      # when MightPulse captured these numbers
-                caps.append(cap)
-            with open(os.path.join(out, 'k', '%d.json' % kid), 'w', encoding='utf-8') as f:
-                json.dump(deep, f, ensure_ascii=False, separators=(',', ':'))
-            bt = {x['key']: x['total'] for x in (K.get('board_totals') or [])}
-            icon = (K.get('banner_url') or '').rsplit('/', 1)[-1]
-            rows.append([kid, K.get('name') or None, icon] + [K.get(c) for c in COLS[3:]] + [bt.get(k) for k in TT])
-            if got % 100 == 0:
-                print('%d kingdoms done, %.0f min' % (got, (time.time() - t0) / 60), flush=True)
+            take(kid, fol.ready(kid, resp))
+            if len(rowmap) % 100 == 0:
+                print('%d kingdoms done, %.0f min' % (len(rowmap), (time.time() - t0) / 60), flush=True)
     except DailyLimit:
         print('Stopped: the daily MightPulse limit is used up. Nothing was published.', flush=True)
         tell_workflow(False)
         raise SystemExit(2)
+
+    # Second look at the kingdoms that still have old lists; ends when several in a row are still old
+    is_late = lambda k: src is not None and k in capmap and capmap[k] < src - 600
+    late, misses = [k for k in kids if is_late(k)], 0
+    try:
+        for kid in late[:1500]:
+            resp = fetch(kid)
+            if resp and resp.get('kingdom') and not fol.is_old(resp):
+                take(kid, resp)
+                misses = 0
+            else:
+                misses += 1
+                if misses >= 5:
+                    break
+    except DailyLimit:
+        print('The daily MightPulse limit is used up; the second look ends here.', flush=True)
+    late = [k for k in kids if is_late(k)]
+    rows, got = [rowmap[k] for k in kids if k in rowmap], len(rowmap)
 
     if not only and got < 0.9 * (len(kids) - 20):
         raise SystemExit('Only %d kingdoms could be read. Nothing was published.' % got)
@@ -335,19 +420,20 @@ def main():
         row.append(kv(r[0]))
         final.append(row)
     day = now.strftime('%Y-%m-%d')
-    # capAt: when MightPulse captured the numbers (the oldest capture seen in this run, normally a few minutes after the reset)
-    cap_at = iso(src) if src else (iso(min(caps)) if caps else None)
+    # capAt: when the capture run began that these numbers come from (each k/<number>.json has the exact time of its kingdom)
+    cap_at = iso(src) if src else (iso(min(capmap.values())) if capmap else None)
     idx = {'asOf': day, 'capAt': cap_at, 'kvAsOf': day, 'kvLast': kv.last, 'icons': [icons_all[n] for n in used], 'cols': COLS, 'tt': TT, 'rows': final}
     with open(os.path.join(out, 'kingdoms.json'), 'w', encoding='utf-8') as f:
         json.dump(idx, f, ensure_ascii=False, separators=(',', ':'))
     with open(os.path.join(out, 'status.json'), 'w') as f:
         json.dump({'updated': now.strftime('%Y-%m-%dT%H:%MZ'), 'captured': cap_at, 'kingdoms': got, 'failed': failed[:200],
-                   'minutes': round((time.time() - t0) / 60)}, f)
+                   'minutes': round((time.time() - t0) / 60), 'finished': iso(time.time()), 'waited': round(fol.waited / 60),
+                   'old': len(late), 'old_list': late[:60]}, f)
     with open(os.path.join(out, 'index.html'), 'w') as f:
         f.write('<!doctype html><meta charset="utf-8"><title>Face-off data</title><p>Data for the Face-off page. Updated %s, %d kingdoms.</p>' % (now.strftime('%Y-%m-%d %H:%M UTC'), got))
     open(os.path.join(out, '.nojekyll'), 'w').close()
     tell_workflow(True)
-    print('done: %d kingdoms, %d failed, %.0f min' % (got, len(failed), (time.time() - t0) / 60), flush=True)
+    print('done: %d kingdoms, %d failed, %d with old lists, %.0f min (waited %.0f)' % (got, len(failed), len(late), (time.time() - t0) / 60, fol.waited / 60), flush=True)
 
 
 if __name__ == '__main__':
