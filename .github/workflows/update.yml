@@ -7,8 +7,15 @@ name: Update Face-off data
 # A late or dropped start is caught by the next one.
 on:
   schedule:
+    # GitHub often drops or delays a planned start, so there are several right after the reset.
+    # The first one that comes through does the work, the others find nothing new and end.
+    - cron: '7 0 * * *'
+    - cron: '17 0 * * *'
     - cron: '27 0 * * *'
+    - cron: '37 0 * * *'
+    - cron: '47 0 * * *'
     - cron: '57 0 * * *'
+    - cron: '7 1 * * *'
     - cron: '47 1 * * *'
     - cron: '47 3 * * *'
     - cron: '47 7 * * *'

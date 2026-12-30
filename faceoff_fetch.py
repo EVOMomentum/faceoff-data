@@ -61,7 +61,7 @@ def captured(resp):
 RUN_WINDOW = 3 * 3600     # captures less than this apart belong to the same capture run of the source
 
 
-PATIENCE = 60 * 60        # seconds a run may wait in all for kingdoms that are not released yet
+PATIENCE = 80 * 60        # seconds a run may wait in all for kingdoms that are not released yet
 POLL = 120                # seconds between two looks at such a kingdom
 START_WAIT = 45 * 60      # seconds a night start may wait for the source to begin
 AHEAD = 40                # how far ahead to look to tell "not released yet" from "no longer captured"
