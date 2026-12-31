@@ -4,7 +4,8 @@
 The page counts anonymously at the free counting service Abacus (abacus.jasoncameron.dev),
 with one counter per day and kind:  <kind>.<YYYYMMDD>  (days in UTC)
   v = page views, u = devices that day, ov/kvk/hu/det = views used,
-  img = dashboard image made, lnk = link shared
+  img = dashboard image made, lnk = link shared,
+  ta/tb/tc = devices that stayed at least 30 seconds / 2 minutes / 5 minutes
 This script reads the counters of the last days and stores them in log/visits.json,
 so the numbers stay even if the service drops an old counter. No personal data.
 It is allowed to fail: the data run does not depend on it.
@@ -14,7 +15,7 @@ Usage:  python visits.py [days back, default 3]
 import datetime, json, os, sys, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KINDS = ['v', 'u', 'ov', 'kvk', 'hu', 'det', 'img', 'lnk']
+KINDS = ['v', 'u', 'ov', 'kvk', 'hu', 'det', 'img', 'lnk', 'ta', 'tb', 'tc']
 API = 'https://abacus.jasoncameron.dev/get/%s/%s.%s'
 PAUSE = 0.5      # the service allows 30 requests in 10 seconds
 BUDGET = 90      # seconds this script may take in all; the data run must not wait for the counting service
