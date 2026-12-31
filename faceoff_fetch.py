@@ -17,7 +17,7 @@ The MightPulse key comes from the environment variable MIGHTPULSE_KEY (a GitHub 
 It is never written to any file and never printed.
 Only kingdom numbers are sent to MightPulse. Player IDs are read but never stored.
 
-Usage:  python faceoff_fetch.py <output folder> [--only 447,496] [--pause 1.05] [--force]
+Usage:  python faceoff_fetch.py <output folder> [--only 447,496] [--pause seconds] [--force]
         --force  do the full run even if the site already has the newest data
 """
 import base64, datetime, json, os, sys, time, urllib.error, urllib.request
@@ -28,6 +28,7 @@ KVK = 'https://kingshot.net/api/kvk/matches?season=all&limit=100&page=%d'
 AV_PREFIX = 'https://got-global-avatar.akamaized.net/avatar/'
 KEY = os.environ.get('MIGHTPULSE_KEY', '').strip()
 PAUSE = 1.05          # seconds between the starts of two MightPulse requests (the limit is 60 a minute)
+PAUSE_FAST = 0.2      # the same for an account with the bigger limit of 360 a minute (MightPulse "Mighty")
 _last_call = [0.0]
 
 
@@ -37,6 +38,15 @@ def pace(seconds):
     if wait > 0:
         time.sleep(wait)
     _last_call[0] = time.time()
+
+
+def best_pause():
+    """The pause that fits the limit of the account. Asks MightPulse (free); without a clear answer the slow pace stays."""
+    usage = get_json(API + '/usage', auth=True, tries=2) or {}
+    limit = (usage.get('minute') or {}).get('limit')
+    fast = isinstance(limit, int) and limit >= 350
+    print('MightPulse allows %s requests a minute: %s pace' % (limit or '?', 'fast' if fast else 'normal'), flush=True)
+    return PAUSE_FAST if fast else PAUSE
 
 
 def iso(ts):
@@ -62,6 +72,7 @@ RUN_WINDOW = 3 * 3600     # captures less than this apart belong to the same cap
 
 
 PATIENCE = 80 * 60        # seconds a run may wait in all for kingdoms that are not released yet
+PATIENCE_FAST = 120 * 60  # the same at the fast pace: less time goes into asking, so more of it is waiting
 POLL = 120                # seconds between two looks at such a kingdom
 START_WAIT = 45 * 60      # seconds a night start may wait for the source to begin
 AHEAD = 40                # how far ahead to look to tell "not released yet" from "no longer captured"
@@ -99,6 +110,7 @@ class Follower:
 
     def __init__(self, src, count, pause, fetch):
         self.src, self.count, self.pause, self.fetch = src, count, pause, fetch
+        self.patience = PATIENCE_FAST if pause < 0.5 else PATIENCE
         self.waited = self.tail_waited = 0.0
         self.odd = 0            # kingdoms passed by although their lists are old
         self.on = src is not None
@@ -121,7 +133,7 @@ class Follower:
                 last = kid + AHEAD > self.count
                 if last and self.tail_waited >= 600:            # the last kingdoms of all: ten minutes are enough
                     break
-                if self.waited >= PATIENCE:
+                if self.waited >= self.patience:
                     self.on = False
                     print('Waited %.0f min in all; the remaining kingdoms are taken as they are (from %d on).' % (self.waited / 60, kid), flush=True)
                     break
@@ -302,6 +314,8 @@ def main():
     now = datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc)
 
     try:
+        if '--pause' not in args:
+            pause = best_pause()
         pace(pause)
         first = get_json(API + '/kingdoms?page=1', auth=True)
         if not first:
